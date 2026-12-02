@@ -1,6 +1,7 @@
 use std::collections::VecDeque;
 
 use crate::backend::{Backend, SimulatedBackend};
+use crate::error::AdmissionError;
 use crate::kv_cache::KvCache;
 use crate::request::Request;
 
@@ -38,14 +39,13 @@ impl Scheduler {
         }
     }
 
-    pub fn add_request(&mut self, request: Request) -> Result<(), String> {
+    pub fn add_request(&mut self, request: Request) -> Result<(), AdmissionError> {
         if request.max_tokens() > self.cache.capacity() {
-            return Err(format!(
-                "Request {} needs {} cache slots, but capacity is {}",
-                request.id,
-                request.max_tokens(),
-                self.cache.capacity()
-            ));
+            return Err(AdmissionError::CacheCapacityExceeded {
+                id: request.id,
+                required: request.max_tokens(),
+                capacity: self.cache.capacity(),
+            });
         }
 
         if !request.is_finished() {
@@ -402,5 +402,21 @@ mod tests {
 
         assert!(!scheduler.has_work());
         assert_eq!(scheduler.cache.available(), 10);
+    }
+
+    #[test]
+    fn oversized_request_reports_required_and_available_capacity() {
+        let mut scheduler = Scheduler::new(2, 5);
+
+        assert_eq!(
+            scheduler.add_request(Request::new(7, 6)),
+            Err(crate::error::AdmissionError::CacheCapacityExceeded {
+                id: 7,
+                required: 6,
+                capacity: 5,
+            })
+        );
+
+        assert!(!scheduler.has_work());
     }
 }

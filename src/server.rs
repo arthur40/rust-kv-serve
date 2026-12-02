@@ -17,6 +17,7 @@ use serde::Deserialize;
 use tokio::sync::{mpsc, oneshot};
 
 use crate::engine::EngineCommand;
+use crate::error::AdmissionError;
 use crate::request::Request;
 use crate::scheduler::SchedulerEvent;
 
@@ -73,7 +74,14 @@ async fn generate(
                 "Engine unavailable".to_string(),
             )
         })?
-        .map_err(|error| (StatusCode::BAD_REQUEST, error))?;
+        .map_err(|error| {
+            let status = match &error {
+                AdmissionError::CacheCapacityExceeded { .. } => StatusCode::BAD_REQUEST,
+                AdmissionError::DuplicateRequest { .. } => StatusCode::CONFLICT,
+            };
+
+            (status, error.to_string())
+        })?;
 
     let stream = async_stream::stream! {
         let mut finished = false;

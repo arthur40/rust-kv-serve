@@ -1,5 +1,6 @@
 mod backend;
 mod engine;
+mod error;
 mod kv_cache;
 mod request;
 mod scheduler;
