@@ -4,7 +4,8 @@ use crate::backend::{Backend, SimulatedBackend};
 use crate::kv_cache::KvCache;
 use crate::request::Request;
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
 pub enum SchedulerEvent {
     TokenGenerated {
         id: u64,

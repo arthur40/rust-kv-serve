@@ -1,0 +1,208 @@
+use std::sync::{
+    Arc,
+    atomic::{AtomicU64, Ordering},
+};
+
+use axum::{
+    Json, Router,
+    extract::State,
+    http::StatusCode,
+    response::{
+        IntoResponse, Response,
+        sse::{Event, KeepAlive, Sse},
+    },
+    routing::post,
+};
+use serde::Deserialize;
+use tokio::sync::{mpsc, oneshot};
+
+use crate::engine::EngineCommand;
+use crate::request::Request;
+use crate::scheduler::SchedulerEvent;
+
+#[derive(Clone)]
+struct AppState {
+    commands: mpsc::Sender<EngineCommand>,
+    next_id: Arc<AtomicU64>,
+}
+
+#[derive(Deserialize)]
+struct GenerateRequest {
+    max_tokens: usize,
+}
+
+pub fn router(commands: mpsc::Sender<EngineCommand>) -> Router {
+    let state = AppState {
+        commands,
+        next_id: Arc::new(AtomicU64::new(1)),
+    };
+
+    Router::new()
+        .route("/generate", post(generate))
+        .with_state(state)
+}
+
+async fn generate(
+    State(state): State<AppState>,
+    Json(input): Json<GenerateRequest>,
+) -> Result<Response, (StatusCode, String)> {
+    let id = state.next_id.fetch_add(1, Ordering::Relaxed);
+    let (event_tx, mut event_rx) = mpsc::channel(32);
+    let (reply_tx, reply_rx) = oneshot::channel();
+
+    state
+        .commands
+        .send(EngineCommand::Submit {
+            request: Request::new(id, input.max_tokens),
+            events: event_tx,
+            reply: reply_tx,
+        })
+        .await
+        .map_err(|_| {
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                "Engine unavailable".to_string(),
+            )
+        })?;
+
+    reply_rx
+        .await
+        .map_err(|_| {
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                "Engine unavailable".to_string(),
+            )
+        })?
+        .map_err(|error| (StatusCode::BAD_REQUEST, error))?;
+
+    let stream = async_stream::stream! {
+        let mut finished = false;
+
+        while let Some(event) = event_rx.recv().await {
+            finished = matches!(&event, SchedulerEvent::Finished { .. });
+
+            yield Event::default().json_data(event);
+
+            if finished {
+                break;
+            }
+        }
+
+        if !finished {
+            yield Event::default()
+                .event("error")
+                .json_data("Stream ended before completion");
+        }
+    };
+
+    Ok(Sse::new(stream)
+        .keep_alive(KeepAlive::default())
+        .into_response())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::router;
+    use crate::{engine, scheduler::Scheduler};
+    use axum::{
+        body::{Body, to_bytes},
+        http::{HeaderMap, Request, StatusCode, header},
+    };
+    use serde_json::{Value, json};
+    use tokio::sync::mpsc;
+    use tokio::time::{Duration, timeout};
+    use tower::ServiceExt;
+
+    async fn generate(body: &str) -> (StatusCode, HeaderMap, String) {
+        timeout(Duration::from_secs(3), async {
+            let (command_tx, command_rx) = mpsc::channel(16);
+            let task = tokio::spawn(engine::run(Scheduler::new(2, 10), command_rx));
+
+            let app = router(command_tx);
+
+            let response = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri("/generate")
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(Body::from(body.to_owned()))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+
+            drop(app);
+
+            let status = response.status();
+            let headers = response.headers().clone();
+
+            let bytes = to_bytes(response.into_body(), 64 * 1024).await.unwrap();
+
+            task.await.unwrap().unwrap();
+
+            (status, headers, String::from_utf8(bytes.to_vec()).unwrap())
+        })
+        .await
+        .expect("HTTP request or engine shutdown timed out")
+    }
+
+    #[tokio::test]
+    async fn streams_tokens_then_completion() {
+        let (status, headers, body) = generate(r#"{"max_tokens":2}"#).await;
+
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(headers[header::CONTENT_TYPE], "text/event-stream");
+
+        let events: Vec<Value> = body
+            .lines()
+            .filter_map(|line| line.strip_prefix("data:"))
+            .map(|data| serde_json::from_str(data.trim()).unwrap())
+            .collect();
+
+        assert_eq!(
+            events,
+            vec![
+                json!({
+                    "type": "token_generated",
+                    "id": 1,
+                    "count": 1,
+                    "token": "token_1"
+                }),
+                json!({
+                    "type": "token_generated",
+                    "id": 1,
+                    "count": 2,
+                    "token": "token_2"
+                }),
+                json!({
+                    "type": "finished",
+                    "id": 1
+                }),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn oversized_request_returns_bad_request() {
+        let (status, _, body) = generate(r#"{"max_tokens":11}"#).await;
+
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert!(body.contains("capacity"));
+    }
+
+    #[tokio::test]
+    async fn malformed_json_returns_bad_request() {
+        let (status, _, _) = generate("{").await;
+
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn missing_max_tokens_is_rejected() {
+        let (status, _, _) = generate("{}").await;
+
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    }
+}
