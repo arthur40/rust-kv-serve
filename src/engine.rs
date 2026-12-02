@@ -190,4 +190,125 @@ mod tests {
         .await
         .expect("Engine did not finish");
     }
+
+    async fn submit(
+        commands: &mpsc::Sender<EngineCommand>,
+        id: u64,
+        max_tokens: usize,
+        buffer_size: usize,
+    ) -> mpsc::Receiver<SchedulerEvent> {
+        let (event_tx, event_rx) = mpsc::channel(buffer_size);
+        let (reply_tx, reply_rx) = oneshot::channel();
+
+        commands
+            .send(EngineCommand::Submit {
+                request: Request::new(id, max_tokens),
+                events: event_tx,
+                reply: reply_tx,
+            })
+            .await
+            .unwrap();
+
+        reply_rx.await.unwrap().unwrap();
+
+        event_rx
+    }
+
+    async fn collect(mut events: mpsc::Receiver<SchedulerEvent>) -> Vec<SchedulerEvent> {
+        let mut received = Vec::new();
+
+        while let Some(event) = events.recv().await {
+            received.push(event);
+        }
+
+        received
+    }
+
+    #[tokio::test]
+    async fn requests_receive_only_their_own_events() {
+        timeout(Duration::from_secs(3), async {
+            let (command_tx, command_rx) = mpsc::channel(16);
+            let task = tokio::spawn(run(Scheduler::new(2, 10), command_rx));
+
+            let first = submit(&command_tx, 1, 2, 16).await;
+            let second = submit(&command_tx, 2, 1, 16).await;
+
+            drop(command_tx);
+
+            let (first, second) = tokio::join!(collect(first), collect(second),);
+
+            assert_eq!(
+                first,
+                vec![
+                    SchedulerEvent::TokenGenerated {
+                        id: 1,
+                        count: 1,
+                        token: "token_1".to_string(),
+                    },
+                    SchedulerEvent::TokenGenerated {
+                        id: 1,
+                        count: 2,
+                        token: "token_2".to_string(),
+                    },
+                    SchedulerEvent::Finished { id: 1 },
+                ]
+            );
+
+            assert_eq!(
+                second,
+                vec![
+                    SchedulerEvent::TokenGenerated {
+                        id: 2,
+                        count: 1,
+                        token: "token_1".to_string(),
+                    },
+                    SchedulerEvent::Finished { id: 2 },
+                ]
+            );
+
+            task.await.unwrap().unwrap();
+        })
+        .await
+        .expect("Engine did not finish");
+    }
+
+    #[tokio::test]
+    async fn full_output_buffer_releases_cache_for_waiting_request() {
+        timeout(Duration::from_secs(3), async {
+            let (command_tx, command_rx) = mpsc::channel(16);
+            let task = tokio::spawn(run(Scheduler::new(2, 10), command_rx));
+
+            let slow = submit(&command_tx, 1, 10, 1).await;
+            let healthy = submit(&command_tx, 2, 1, 16).await;
+
+            drop(command_tx);
+
+            let healthy_events = collect(healthy).await;
+
+            assert_eq!(
+                healthy_events,
+                vec![
+                    SchedulerEvent::TokenGenerated {
+                        id: 2,
+                        count: 1,
+                        token: "token_1".to_string(),
+                    },
+                    SchedulerEvent::Finished { id: 2 },
+                ]
+            );
+
+            task.await.unwrap().unwrap();
+
+            assert_eq!(
+                collect(slow).await,
+                vec![SchedulerEvent::TokenGenerated {
+                    id: 1,
+                    count: 1,
+                    token: "token_1".to_string(),
+                }]
+            );
+        })
+        .await
+        .expect("Slow client blocked the engine");
+    }
 }
