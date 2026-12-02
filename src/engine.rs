@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::time::Duration;
 
 use tokio::sync::{mpsc, oneshot};
@@ -7,7 +8,11 @@ use crate::request::Request;
 use crate::scheduler::{Scheduler, SchedulerEvent};
 
 pub enum EngineCommand {
-    Submit(Request),
+    Submit {
+        request: Request,
+        events: mpsc::Sender<SchedulerEvent>,
+        reply: oneshot::Sender<Result<(), String>>,
+    },
     Cancel {
         id: u64,
         reply: oneshot::Sender<bool>,
@@ -17,8 +22,9 @@ pub enum EngineCommand {
 pub async fn run(
     mut scheduler: Scheduler,
     mut commands: mpsc::Receiver<EngineCommand>,
-    events: mpsc::Sender<SchedulerEvent>,
 ) -> Result<(), String> {
+    let mut outputs: HashMap<u64, mpsc::Sender<SchedulerEvent>> = HashMap::new();
+
     let mut ticker = time::interval(Duration::from_millis(200));
     ticker.set_missed_tick_behavior(MissedTickBehavior::Skip);
 
@@ -28,22 +34,72 @@ pub async fn run(
         tokio::select! {
             command = commands.recv(), if receiving => {
                 match command {
-                    Some(EngineCommand::Submit(request)) => {
-                        scheduler.add_request(request)?;
+                    Some(EngineCommand::Submit {
+                        request,
+                        events,
+                        reply,
+                    }) => {
+                        let id = request.id;
+
+                        if outputs.contains_key(&id) {
+                            let _ = reply.send(Err(
+                                format!("Request {id} already exists")
+                            ));
+                            continue;
+                        }
+
+                        if request.is_finished() {
+                            let _ = events.try_send(
+                                SchedulerEvent::Finished { id }
+                            );
+                            let _ = reply.send(Ok(()));
+                            continue;
+                        }
+
+                        match scheduler.add_request(request) {
+                            Ok(()) => {
+                                outputs.insert(id, events);
+                                let _ = reply.send(Ok(()));
+                            }
+                            Err(error) => {
+                                let _ = reply.send(Err(error));
+                            }
+                        }
                     }
                     Some(EngineCommand::Cancel { id, reply }) => {
                         let cancelled = scheduler.cancel(id);
+                        outputs.remove(&id);
                         let _ = reply.send(cancelled);
                     }
                     None => receiving = false,
                 }
             }
             _ = ticker.tick(), if scheduler.has_work() => {
+                outputs.retain(|id, sender| {
+                    if sender.is_closed() {
+                        scheduler.cancel(*id);
+                        false
+                    } else {
+                        true
+                    }
+                });
+
                 for event in scheduler.step() {
-                    events
-                        .send(event)
-                        .await
-                        .map_err(|error| error.to_string())?;
+                    let (id, finished) = match &event {
+                        SchedulerEvent::TokenGenerated { id, .. } => (*id, false),
+                        SchedulerEvent::Finished { id } => (*id, true),
+                    };
+
+                    let Some(sender) = outputs.get(&id) else {
+                        continue;
+                    };
+
+                    if sender.try_send(event).is_err() {
+                        scheduler.cancel(id);
+                        outputs.remove(&id);
+                    } else if finished {
+                        outputs.remove(&id);
+                    }
                 }
             }
         }
@@ -65,14 +121,22 @@ mod tests {
         timeout(Duration::from_secs(3), async {
             let scheduler = Scheduler::new(1, 100);
             let (command_tx, command_rx) = mpsc::channel(16);
-            let (event_tx, mut event_rx) = mpsc::channel(32);
 
-            let task = tokio::spawn(run(scheduler, command_rx, event_tx));
+            let task = tokio::spawn(run(scheduler, command_rx));
+
+            let (event_tx, mut event_rx) = mpsc::channel(32);
+            let (reply_tx, reply_rx) = oneshot::channel();
 
             command_tx
-                .send(EngineCommand::Submit(Request::new(1, 100)))
+                .send(EngineCommand::Submit {
+                    request: Request::new(1, 100),
+                    events: event_tx,
+                    reply: reply_tx,
+                })
                 .await
                 .unwrap();
+
+            reply_rx.await.unwrap().unwrap();
 
             assert!(matches!(
                 event_rx.recv().await,
@@ -91,28 +155,36 @@ mod tests {
 
             assert!(reply_rx.await.unwrap());
 
+            while let Some(event) = event_rx.recv().await {
+                assert!(!matches!(event, SchedulerEvent::Finished { id: 1 }));
+            }
+
+            let (event_tx, mut event_rx) = mpsc::channel(32);
+            let (reply_tx, reply_rx) = oneshot::channel();
+
             command_tx
-                .send(EngineCommand::Submit(Request::new(2, 1)))
+                .send(EngineCommand::Submit {
+                    request: Request::new(2, 100),
+                    events: event_tx,
+                    reply: reply_tx,
+                })
                 .await
                 .unwrap();
 
+            reply_rx.await.unwrap().unwrap();
+
+            assert_eq!(
+                event_rx.recv().await,
+                Some(SchedulerEvent::TokenGenerated {
+                    id: 2,
+                    count: 1,
+                    token: "token_1".to_string(),
+                })
+            );
+
+            drop(event_rx);
             drop(command_tx);
 
-            let mut second_finished = false;
-
-            while let Some(event) = event_rx.recv().await {
-                match event {
-                    SchedulerEvent::Finished { id: 1 } => {
-                        panic!("Cancelled request finished normally");
-                    }
-                    SchedulerEvent::Finished { id: 2 } => {
-                        second_finished = true;
-                    }
-                    _ => {}
-                }
-            }
-
-            assert!(second_finished);
             task.await.unwrap().unwrap();
         })
         .await
