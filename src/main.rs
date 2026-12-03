@@ -27,11 +27,7 @@ async fn main() -> Result<(), String> {
 
     let (command_tx, command_rx) = mpsc::channel(16);
 
-    tokio::spawn(async move {
-        if let Err(error) = engine::run(scheduler, command_rx).await {
-            eprintln!("Engine failed: {error}");
-        }
-    });
+    let engine_task = tokio::spawn(engine::run(scheduler, command_rx));
 
     println!("Listening on http://{address}");
     println!(
@@ -39,7 +35,27 @@ async fn main() -> Result<(), String> {
         config.max_active, config.cache_capacity
     );
 
-    axum::serve(listener, server::router(command_tx))
-        .await
-        .map_err(|error| error.to_string())
+    let server_result = axum::serve(listener, server::router(command_tx))
+        .with_graceful_shutdown(shutdown_signal())
+        .await;
+
+    let engine_result = engine_task.await.map_err(|error| error.to_string())?;
+
+    server_result.map_err(|error| error.to_string())?;
+    engine_result?;
+
+    println!("Server stopped cleanly.");
+
+    Ok(())
+}
+
+async fn shutdown_signal() {
+    match tokio::signal::ctrl_c().await {
+        Ok(()) => {
+            println!("Shutting down; waiting for existing requests...");
+        }
+        Err(error) => {
+            eprintln!("Could not listen for Ctrl+C: {error}");
+        }
+    }
 }
