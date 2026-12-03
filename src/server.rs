@@ -311,6 +311,7 @@ mod tests {
                 json!({
                     "active_requests": 0,
                     "waiting_requests": 0,
+                    "cache_used": 0,
                     "cache_reserved": 0,
                     "cache_capacity": 10
                 })

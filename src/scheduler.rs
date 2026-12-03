@@ -22,6 +22,7 @@ pub enum SchedulerEvent {
 pub struct SchedulerStats {
     pub active_requests: usize,
     pub waiting_requests: usize,
+    pub cache_used: usize,
     pub cache_reserved: usize,
     pub cache_capacity: usize,
 }
@@ -129,6 +130,11 @@ impl Scheduler {
         SchedulerStats {
             active_requests: self.active.len(),
             waiting_requests: self.waiting.len(),
+            cache_used: self
+                .active
+                .iter()
+                .map(|request| request.generated_tokens())
+                .sum(),
             cache_reserved: self.cache.capacity() - self.cache.available(),
             cache_capacity: self.cache.capacity(),
         }
@@ -451,6 +457,7 @@ mod tests {
             SchedulerStats {
                 active_requests: 0,
                 waiting_requests: 2,
+                cache_used: 0,
                 cache_reserved: 0,
                 cache_capacity: 5,
             }
@@ -463,6 +470,7 @@ mod tests {
             SchedulerStats {
                 active_requests: 1,
                 waiting_requests: 1,
+                cache_used: 1,
                 cache_reserved: 4,
                 cache_capacity: 5,
             }
@@ -476,6 +484,7 @@ mod tests {
             SchedulerStats {
                 active_requests: 1,
                 waiting_requests: 0,
+                cache_used: 1,
                 cache_reserved: 2,
                 cache_capacity: 5,
             }
@@ -488,9 +497,47 @@ mod tests {
             SchedulerStats {
                 active_requests: 0,
                 waiting_requests: 0,
+                cache_used: 0,
                 cache_reserved: 0,
                 cache_capacity: 5,
             }
         );
+    }
+
+    #[test]
+    fn cache_usage_grows_with_generation_and_is_reclaimed() {
+        let mut scheduler = Scheduler::new(1, 10);
+
+        scheduler.add_request(Request::new(1, 4)).unwrap();
+
+        assert_eq!(scheduler.stats().cache_used, 0);
+        assert_eq!(scheduler.stats().cache_reserved, 0);
+
+        scheduler.step();
+
+        assert_eq!(scheduler.stats().cache_used, 1);
+        assert_eq!(scheduler.stats().cache_reserved, 4);
+
+        scheduler.step();
+
+        assert_eq!(scheduler.stats().cache_used, 2);
+        assert_eq!(scheduler.stats().cache_reserved, 4);
+
+        assert!(scheduler.cancel(1));
+
+        assert_eq!(scheduler.stats().cache_used, 0);
+        assert_eq!(scheduler.stats().cache_reserved, 0);
+
+        scheduler.add_request(Request::new(2, 2)).unwrap();
+
+        scheduler.step();
+
+        assert_eq!(scheduler.stats().cache_used, 1);
+        assert_eq!(scheduler.stats().cache_reserved, 2);
+
+        scheduler.step();
+
+        assert_eq!(scheduler.stats().cache_used, 0);
+        assert_eq!(scheduler.stats().cache_reserved, 0);
     }
 }
