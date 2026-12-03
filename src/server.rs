@@ -11,7 +11,7 @@ use axum::{
         IntoResponse, Response,
         sse::{Event, KeepAlive, Sse},
     },
-    routing::post,
+    routing::{get, post},
 };
 use serde::Deserialize;
 use tokio::sync::{mpsc, oneshot};
@@ -19,7 +19,7 @@ use tokio::sync::{mpsc, oneshot};
 use crate::engine::EngineCommand;
 use crate::error::AdmissionError;
 use crate::request::Request;
-use crate::scheduler::SchedulerEvent;
+use crate::scheduler::{SchedulerEvent, SchedulerStats};
 
 #[derive(Clone)]
 struct AppState {
@@ -40,6 +40,7 @@ pub fn router(commands: mpsc::Sender<EngineCommand>) -> Router {
 
     Router::new()
         .route("/generate", post(generate))
+        .route("/stats", get(stats))
         .with_state(state)
 }
 
@@ -106,6 +107,32 @@ async fn generate(
     Ok(Sse::new(stream)
         .keep_alive(KeepAlive::default())
         .into_response())
+}
+
+async fn stats(
+    State(state): State<AppState>,
+) -> Result<Json<SchedulerStats>, (StatusCode, String)> {
+    let (reply_tx, reply_rx) = oneshot::channel();
+
+    state
+        .commands
+        .send(EngineCommand::Stats { reply: reply_tx })
+        .await
+        .map_err(|_| {
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                "Engine unavailable".to_string(),
+            )
+        })?;
+
+    let snapshot = reply_rx.await.map_err(|_| {
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "Engine unavailable".to_string(),
+        )
+    })?;
+
+    Ok(Json(snapshot))
 }
 
 #[cfg(test)]
@@ -212,5 +239,48 @@ mod tests {
         let (status, _, _) = generate("{}").await;
 
         assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    }
+
+    #[tokio::test]
+    async fn stats_reports_idle_scheduler() {
+        timeout(Duration::from_secs(3), async {
+            let (command_tx, command_rx) = mpsc::channel(16);
+            let task = tokio::spawn(engine::run(Scheduler::new(2, 10), command_rx));
+
+            let app = router(command_tx);
+
+            let response = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .uri("/stats")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+
+            drop(app);
+
+            assert_eq!(response.status(), StatusCode::OK);
+
+            let bytes = to_bytes(response.into_body(), 64 * 1024).await.unwrap();
+
+            let snapshot: Value = serde_json::from_slice(&bytes).unwrap();
+
+            assert_eq!(
+                snapshot,
+                json!({
+                    "active_requests": 0,
+                    "waiting_requests": 0,
+                    "cache_reserved": 0,
+                    "cache_capacity": 10
+                })
+            );
+
+            task.await.unwrap().unwrap();
+        })
+        .await
+        .expect("Stats request or engine shutdown timed out");
     }
 }

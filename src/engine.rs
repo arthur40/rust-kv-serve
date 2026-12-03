@@ -6,7 +6,7 @@ use tokio::time::{self, MissedTickBehavior};
 
 use crate::error::AdmissionError;
 use crate::request::Request;
-use crate::scheduler::{Scheduler, SchedulerEvent};
+use crate::scheduler::{Scheduler, SchedulerEvent, SchedulerStats};
 
 pub enum EngineCommand {
     Submit {
@@ -17,6 +17,9 @@ pub enum EngineCommand {
     Cancel {
         id: u64,
         reply: oneshot::Sender<bool>,
+    },
+    Stats {
+        reply: oneshot::Sender<SchedulerStats>,
     },
 }
 
@@ -33,77 +36,80 @@ pub async fn run(
 
     while receiving || scheduler.has_work() {
         tokio::select! {
-                    command = commands.recv(), if receiving => {
-                        match command {
-                            Some(EngineCommand::Submit {
-                                request,
-                                events,
-                                reply,
-                            }) => {
-                                let id = request.id;
+                            command = commands.recv(), if receiving => {
+                                match command {
+                                    Some(EngineCommand::Submit {
+                                        request,
+                                        events,
+                                        reply,
+                                    }) => {
+                                        let id = request.id;
 
-                                if outputs.contains_key(&id) {
-            let _ = reply.send(Err(
-                AdmissionError::DuplicateRequest { id }
-            ));
-            continue;
-        }
-
-                                if request.is_finished() {
-                                    let _ = events.try_send(
-                                        SchedulerEvent::Finished { id }
-                                    );
-                                    let _ = reply.send(Ok(()));
-                                    continue;
-                                }
-
-                                match scheduler.add_request(request) {
-                                    Ok(()) => {
-                                        outputs.insert(id, events);
-                                        let _ = reply.send(Ok(()));
-                                    }
-                                    Err(error) => {
-                                        let _ = reply.send(Err(error));
-                                    }
-                                }
-                            }
-                            Some(EngineCommand::Cancel { id, reply }) => {
-                                let cancelled = scheduler.cancel(id);
-                                outputs.remove(&id);
-                                let _ = reply.send(cancelled);
-                            }
-                            None => receiving = false,
-                        }
-                    }
-                    _ = ticker.tick(), if scheduler.has_work() => {
-                        outputs.retain(|id, sender| {
-                            if sender.is_closed() {
-                                scheduler.cancel(*id);
-                                false
-                            } else {
-                                true
-                            }
-                        });
-
-                        for event in scheduler.step() {
-                            let (id, finished) = match &event {
-                                SchedulerEvent::TokenGenerated { id, .. } => (*id, false),
-                                SchedulerEvent::Finished { id } => (*id, true),
-                            };
-
-                            let Some(sender) = outputs.get(&id) else {
-                                continue;
-                            };
-
-                            if sender.try_send(event).is_err() {
-                                scheduler.cancel(id);
-                                outputs.remove(&id);
-                            } else if finished {
-                                outputs.remove(&id);
-                            }
-                        }
-                    }
+                                        if outputs.contains_key(&id) {
+                    let _ = reply.send(Err(
+                        AdmissionError::DuplicateRequest { id }
+                    ));
+                    continue;
                 }
+
+                                        if request.is_finished() {
+                                            let _ = events.try_send(
+                                                SchedulerEvent::Finished { id }
+                                            );
+                                            let _ = reply.send(Ok(()));
+                                            continue;
+                                        }
+
+                                        match scheduler.add_request(request) {
+                                            Ok(()) => {
+                                                outputs.insert(id, events);
+                                                let _ = reply.send(Ok(()));
+                                            }
+                                            Err(error) => {
+                                                let _ = reply.send(Err(error));
+                                            }
+                                        }
+                                    }
+                                    Some(EngineCommand::Cancel { id, reply }) => {
+                                        let cancelled = scheduler.cancel(id);
+                                        outputs.remove(&id);
+                                        let _ = reply.send(cancelled);
+                                    }
+                                    Some(EngineCommand::Stats { reply }) => {
+            let _ = reply.send(scheduler.stats());
+        }
+                                    None => receiving = false,
+                                }
+                            }
+                            _ = ticker.tick(), if scheduler.has_work() => {
+                                outputs.retain(|id, sender| {
+                                    if sender.is_closed() {
+                                        scheduler.cancel(*id);
+                                        false
+                                    } else {
+                                        true
+                                    }
+                                });
+
+                                for event in scheduler.step() {
+                                    let (id, finished) = match &event {
+                                        SchedulerEvent::TokenGenerated { id, .. } => (*id, false),
+                                        SchedulerEvent::Finished { id } => (*id, true),
+                                    };
+
+                                    let Some(sender) = outputs.get(&id) else {
+                                        continue;
+                                    };
+
+                                    if sender.try_send(event).is_err() {
+                                        scheduler.cancel(id);
+                                        outputs.remove(&id);
+                                    } else if finished {
+                                        outputs.remove(&id);
+                                    }
+                                }
+                            }
+                        }
     }
 
     Ok(())

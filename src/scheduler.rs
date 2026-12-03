@@ -18,6 +18,14 @@ pub enum SchedulerEvent {
     },
 }
 
+#[derive(Debug, PartialEq, Eq, serde::Serialize)]
+pub struct SchedulerStats {
+    pub active_requests: usize,
+    pub waiting_requests: usize,
+    pub cache_reserved: usize,
+    pub cache_capacity: usize,
+}
+
 pub struct Scheduler {
     active: Vec<Request>,
     waiting: VecDeque<Request>,
@@ -115,6 +123,15 @@ impl Scheduler {
         }
 
         false
+    }
+
+    pub fn stats(&self) -> SchedulerStats {
+        SchedulerStats {
+            active_requests: self.active.len(),
+            waiting_requests: self.waiting.len(),
+            cache_reserved: self.cache.capacity() - self.cache.available(),
+            cache_capacity: self.cache.capacity(),
+        }
     }
 }
 
@@ -418,5 +435,62 @@ mod tests {
         );
 
         assert!(!scheduler.has_work());
+    }
+
+    #[test]
+    fn stats_track_admission_cancellation_and_completion() {
+        use super::SchedulerStats;
+
+        let mut scheduler = Scheduler::new(2, 5);
+
+        scheduler.add_request(Request::new(1, 4)).unwrap();
+        scheduler.add_request(Request::new(2, 2)).unwrap();
+
+        assert_eq!(
+            scheduler.stats(),
+            SchedulerStats {
+                active_requests: 0,
+                waiting_requests: 2,
+                cache_reserved: 0,
+                cache_capacity: 5,
+            }
+        );
+
+        scheduler.step();
+
+        assert_eq!(
+            scheduler.stats(),
+            SchedulerStats {
+                active_requests: 1,
+                waiting_requests: 1,
+                cache_reserved: 4,
+                cache_capacity: 5,
+            }
+        );
+
+        assert!(scheduler.cancel(1));
+        scheduler.step();
+
+        assert_eq!(
+            scheduler.stats(),
+            SchedulerStats {
+                active_requests: 1,
+                waiting_requests: 0,
+                cache_reserved: 2,
+                cache_capacity: 5,
+            }
+        );
+
+        scheduler.step();
+
+        assert_eq!(
+            scheduler.stats(),
+            SchedulerStats {
+                active_requests: 0,
+                waiting_requests: 0,
+                cache_reserved: 0,
+                cache_capacity: 5,
+            }
+        );
     }
 }
