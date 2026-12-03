@@ -5,13 +5,13 @@ use std::sync::{
 
 use axum::{
     Json, Router,
-    extract::State,
+    extract::{Path, State},
     http::StatusCode,
     response::{
         IntoResponse, Response,
         sse::{Event, KeepAlive, Sse},
     },
-    routing::{get, post},
+    routing::{delete, get, post},
 };
 use serde::Deserialize;
 use tokio::sync::{mpsc, oneshot};
@@ -41,6 +41,7 @@ pub fn router(commands: mpsc::Sender<EngineCommand>) -> Router {
     Router::new()
         .route("/generate", post(generate))
         .route("/stats", get(stats))
+        .route("/requests/{id}", delete(cancel_request))
         .with_state(state)
 }
 
@@ -133,6 +134,43 @@ async fn stats(
     })?;
 
     Ok(Json(snapshot))
+}
+
+async fn cancel_request(
+    State(state): State<AppState>,
+    Path(id): Path<u64>,
+) -> Result<StatusCode, (StatusCode, String)> {
+    let (reply_tx, reply_rx) = oneshot::channel();
+
+    state
+        .commands
+        .send(EngineCommand::Cancel {
+            id,
+            reply: reply_tx,
+        })
+        .await
+        .map_err(|_| {
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                "Engine unavailable".to_string(),
+            )
+        })?;
+
+    let cancelled = reply_rx.await.map_err(|_| {
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "Engine unavailable".to_string(),
+        )
+    })?;
+
+    if cancelled {
+        Ok(StatusCode::NO_CONTENT)
+    } else {
+        Err((
+            StatusCode::NOT_FOUND,
+            format!("Request {id} is not active or waiting"),
+        ))
+    }
 }
 
 #[cfg(test)]
@@ -282,5 +320,79 @@ mod tests {
         })
         .await
         .expect("Stats request or engine shutdown timed out");
+    }
+
+    #[tokio::test]
+    async fn cancellation_endpoint_removes_request_and_releases_cache() {
+        timeout(Duration::from_secs(3), async {
+            let (command_tx, command_rx) = mpsc::channel(16);
+            let task = tokio::spawn(engine::run(Scheduler::new(2, 100), command_rx));
+
+            let app = router(command_tx);
+
+            let generation = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri("/generate")
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(Body::from(r#"{"max_tokens":100}"#))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+
+            assert_eq!(generation.status(), StatusCode::OK);
+
+            for expected in [StatusCode::NO_CONTENT, StatusCode::NOT_FOUND] {
+                let response = app
+                    .clone()
+                    .oneshot(
+                        Request::builder()
+                            .method("DELETE")
+                            .uri("/requests/1")
+                            .body(Body::empty())
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+
+                assert_eq!(response.status(), expected);
+            }
+
+            let response = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .uri("/stats")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+
+            assert_eq!(response.status(), StatusCode::OK);
+
+            let bytes = to_bytes(response.into_body(), 64 * 1024).await.unwrap();
+
+            let snapshot: Value = serde_json::from_slice(&bytes).unwrap();
+
+            assert_eq!(snapshot["active_requests"], json!(0));
+            assert_eq!(snapshot["waiting_requests"], json!(0));
+            assert_eq!(snapshot["cache_reserved"], json!(0));
+
+            let bytes = to_bytes(generation.into_body(), 64 * 1024).await.unwrap();
+
+            let stream = String::from_utf8(bytes.to_vec()).unwrap();
+
+            assert!(stream.contains("event: error"));
+            assert!(!stream.contains(r#""type":"finished""#));
+
+            drop(app);
+            task.await.unwrap().unwrap();
+        })
+        .await
+        .expect("Cancellation test timed out");
     }
 }
