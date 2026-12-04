@@ -1,3 +1,5 @@
+//! Starts the server and waits for a clean shutdown.
+
 mod backend;
 mod config;
 mod engine;
@@ -14,6 +16,7 @@ use tokio::net::TcpListener;
 use tokio::sync::mpsc;
 
 #[tokio::main]
+/// Reads the configuration, starts the engine, and serves HTTP requests.
 async fn main() -> Result<(), String> {
     let config = Config::parse();
 
@@ -49,6 +52,7 @@ async fn main() -> Result<(), String> {
     Ok(())
 }
 
+/// Waits for Ctrl+C so the server can finish existing requests before exiting.
 async fn shutdown_signal() {
     match tokio::signal::ctrl_c().await {
         Ok(()) => {

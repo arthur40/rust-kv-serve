@@ -1,12 +1,21 @@
+//! Produces placeholder tokens for a batch of requests.
+
 use crate::request::Request;
 
+/// Defines how a backend generates tokens for a batch.
 pub trait Backend {
+    /// Returns one token for each request, in the same order.
+    /// The scheduler passes unfinished requests and updates their progress afterward.
     fn generate_batch(&mut self, requests: &[Request]) -> Vec<String>;
 }
 
+/// Generates tokens named `token_1`, `token_2`, and so on.
+/// It does not run a language model.
 pub struct SimulatedBackend;
 
 impl Backend for SimulatedBackend {
+    /// Returns one token for each request, in the same order.
+    /// The scheduler passes unfinished requests and updates their progress afterward.
     fn generate_batch(&mut self, requests: &[Request]) -> Vec<String> {
         requests
             .iter()

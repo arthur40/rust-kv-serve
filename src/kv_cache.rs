@@ -1,9 +1,17 @@
+//! Keeps track of reserved space in the simulated KV cache.
+
+/// Tracks cache capacity and reservations in token slots.
+///
+/// This only counts slots; it does not allocate model memory.
 pub struct KvCache {
+    /// The total number of token slots.
     capacity: usize,
+    /// Slots reserved for active requests.
     reserved: usize,
 }
 
 impl KvCache {
+    /// Creates an empty cache budget with the given capacity.
     pub fn new(capacity: usize) -> Self {
         Self {
             capacity,
@@ -11,10 +19,13 @@ impl KvCache {
         }
     }
 
+    /// Returns the number of slots that are not reserved.
     pub fn available(&self) -> usize {
         self.capacity - self.reserved
     }
 
+    /// Reserves the requested slots if they fit.
+    /// Returns false without changing the budget if there is not enough space.
     pub fn try_reserve(&mut self, tokens: usize) -> bool {
         if tokens > self.available() {
             return false;
@@ -24,11 +35,16 @@ impl KvCache {
         true
     }
 
+    /// Returns reserved slots to the budget.
+    ///
+    /// # Panics
+    /// Panics if more slots are released than are currently reserved.
     pub fn release(&mut self, tokens: usize) {
         assert!(tokens <= self.reserved);
         self.reserved -= tokens;
     }
 
+    /// Returns the total cache capacity.
     pub fn capacity(&self) -> usize {
         self.capacity
     }

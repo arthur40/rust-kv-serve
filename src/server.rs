@@ -1,3 +1,5 @@
+//! Exposes generation, cancellation, and statistics over HTTP.
+
 use std::sync::{
     Arc,
     atomic::{AtomicU64, Ordering},
@@ -22,16 +24,22 @@ use crate::request::Request;
 use crate::scheduler::{SchedulerEvent, SchedulerStats};
 
 #[derive(Clone)]
+/// Shared settings used by the HTTP handlers.
 struct AppState {
+    /// Sends commands to the engine.
     commands: mpsc::Sender<EngineCommand>,
+    /// Assigns request IDs across concurrent HTTP handlers.
     next_id: Arc<AtomicU64>,
 }
 
 #[derive(Deserialize)]
+/// The JSON body accepted by the generation endpoint.
 struct GenerateRequest {
+    /// The number of placeholder tokens to generate.
     max_tokens: usize,
 }
 
+/// Builds the HTTP routes using the supplied engine command channel.
 pub fn router(commands: mpsc::Sender<EngineCommand>) -> Router {
     let state = AppState {
         commands,
@@ -45,6 +53,9 @@ pub fn router(commands: mpsc::Sender<EngineCommand>) -> Router {
         .with_state(state)
 }
 
+/// Submits a request and streams its events as server-sent events.
+/// Returns an HTTP error if admission fails. If an accepted stream stops
+/// without finishing normally, it ends with an SSE error event.
 async fn generate(
     State(state): State<AppState>,
     Json(input): Json<GenerateRequest>,
@@ -110,6 +121,7 @@ async fn generate(
         .into_response())
 }
 
+/// Gets a snapshot from the engine and returns it as JSON.
 async fn stats(
     State(state): State<AppState>,
 ) -> Result<Json<SchedulerStats>, (StatusCode, String)> {
@@ -136,6 +148,9 @@ async fn stats(
     Ok(Json(snapshot))
 }
 
+/// Cancels a request by ID.
+/// Returns 204 if it was cancelled, 404 if it was not found, or 503 if the
+/// engine is unavailable.
 async fn cancel_request(
     State(state): State<AppState>,
     Path(id): Path<u64>,

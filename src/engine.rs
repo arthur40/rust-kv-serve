@@ -1,3 +1,5 @@
+//! Runs the scheduler and routes events to each client.
+
 use std::collections::HashMap;
 use std::time::Duration;
 
@@ -8,21 +10,36 @@ use crate::error::AdmissionError;
 use crate::request::Request;
 use crate::scheduler::{Scheduler, SchedulerEvent, SchedulerStats};
 
+/// A message sent to the task that owns the scheduler.
 pub enum EngineCommand {
+    /// Adds a request and supplies its output and reply channels.
     Submit {
+        /// The request to accept.
         request: Request,
+        /// Sends events to this request's client.
         events: mpsc::Sender<SchedulerEvent>,
+        /// Reports whether the request was accepted.
         reply: oneshot::Sender<Result<(), AdmissionError>>,
     },
+    /// Cancels a request and replies with whether it was found.
     Cancel {
+        /// The request ID.
         id: u64,
+        /// Reports whether a request was cancelled.
         reply: oneshot::Sender<bool>,
     },
+    /// Asks for the current scheduler statistics.
     Stats {
+        /// Returns the requested statistics.
         reply: oneshot::Sender<SchedulerStats>,
     },
 }
 
+/// Handles commands and advances generation every 200 milliseconds.
+///
+/// Each request has its own output channel. If that channel is closed or full,
+/// the request is cancelled. When all command senders are dropped, the engine
+/// finishes its remaining work before returning.
 pub async fn run(
     mut scheduler: Scheduler,
     mut commands: mpsc::Receiver<EngineCommand>,
